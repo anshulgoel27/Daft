@@ -936,6 +936,53 @@ def test_difference_symdifference_area():
     assert abs(df["sd"][0] - 6.0) < 1e-6, f"symdifference area: {df['sd'][0]}"
 
 
+def _star(n, r1, r2, dx, dy=0.0):
+    pts = [
+        (dx + (r1 if i % 2 else r2) * math.cos(2 * math.pi * i / n), dy + (r1 if i % 2 else r2) * math.sin(2 * math.pi * i / n))
+        for i in range(n)
+    ]
+    pts.append(pts[0])
+    return "POLYGON((" + ",".join(f"{x!r} {y!r}" for x, y in pts) + "))"
+
+
+def test_overlays_of_densely_crossing_boundaries_are_valid_and_consistent():
+    """Two 3000-vertex lon/lat stars whose boundaries cross thousands of times:
+    the path that indexes the many crossing points and noded pieces. Results
+    are valid and their areas satisfy the set identities."""
+    from daft.functions import st_difference, st_intersection, st_symdifference, st_union
+
+    df = daft.from_pydict(
+        {"a": [_star(3000, 0.01, 0.009, -73.98, 40.75)], "b": [_star(3000, 0.01, 0.009, -73.977, 40.751)]}
+    ).select(st_geomfromtext(daft.col("a")).alias("a"), st_geomfromtext(daft.col("b")).alias("b"))
+    a, b = daft.col("a"), daft.col("b")
+    ops = {"i": st_intersection, "u": st_union, "d": st_difference, "s": st_symdifference}
+    out = df.select(
+        st_area(a).alias("A"),
+        st_area(b).alias("B"),
+        *[st_area(f(a, b)).alias(k) for k, f in ops.items()],
+        *[st_isvalid(f(a, b)).alias("valid_" + k) for k, f in ops.items()],
+    ).to_pydict()
+    v = {k: x[0] for k, x in out.items()}
+    assert all(v["valid_" + k] for k in ops)
+    assert v["u"] == pytest.approx(v["A"] + v["B"] - v["i"], rel=1e-9)
+    assert v["d"] == pytest.approx(v["A"] - v["i"], rel=1e-9)
+    assert v["s"] == pytest.approx(v["u"] - v["i"], rel=1e-9)
+    assert 0 < v["i"] < v["A"]
+
+
+def test_intersection_of_touching_polygons_splits_shared_edge_at_nodes():
+    """B has an extra vertex on the shared edge; the edge is split there, as GEOS does."""
+    from daft.functions import st_astext, st_intersection, st_length
+
+    df = daft.from_pydict(
+        {"a": ["POLYGON((0 0,2 0,2 2,0 2,0 0))"], "b": ["POLYGON((2 0.5,3 0.5,3 1.5,2 1.5,2 1,2 0.5))"]}
+    ).select(st_geomfromtext(daft.col("a")).alias("a"), st_geomfromtext(daft.col("b")).alias("b"))
+    x = st_intersection(daft.col("a"), daft.col("b"))
+    out = df.select(st_astext(x).alias("wkt"), st_length(x).alias("len")).to_pydict()
+    assert out["wkt"] == ["MULTILINESTRING((2 0.5,2 1),(2 1,2 1.5))"]
+    assert out["len"] == [1.0]
+
+
 def test_overlay_point_union_is_multipoint():
     """Overlays accept non-polygon inputs, as PostGIS does: two points union to a MultiPoint."""
     from daft.functions import st_union, st_astext
@@ -1218,6 +1265,73 @@ def test_st_makevalid_does_not_move_vertices_of_valid_polygon():
     geom = st_geomfromtext(daft.col("g"))
     out = df.select(st_area(geom).alias("before"), st_area(st_makevalid(geom)).alias("after")).to_pydict()
     assert out["after"][0] == out["before"][0]
+
+
+def _staircase(steps, x0, y0, s):
+    """A raster-traced blob: a staircase up a diagonal and back, with each
+    step's corner repeated (as raster tracers emit), so ~6*steps vertices."""
+    up = []
+    x, y = x0, y0
+    for _ in range(steps):
+        up += [(x, y), (x + s, y)]
+        x += s
+        up += [(x, y + s)]
+        y += s
+    pts = up + [(px + 3 * s, py - 3 * s) for px, py in reversed(up)]
+    pts.append(pts[0])
+    return "POLYGON((" + ",".join(f"{a!r} {b!r}" for a, b in pts) + "))"
+
+
+_VALID_FOR_MAKEVALID = {
+    "holes": "POLYGON((0 0,10 0,10 10,0 10,0 0),(1 1,2 1,2 2,1 1),(5 5,6 5,6 6,5 6,5 5))",
+    "repeated_points": "POLYGON((0 0,4 0,4 0,4 4,0 4,0 4,0 0))",
+    "island_in_lake": "MULTIPOLYGON(((0 0,10 0,10 10,0 10,0 0),(2 2,8 2,8 8,2 8,2 2)),((4 4,6 4,6 6,4 6,4 4)))",
+    # OGC-valid; the fast validity screen leaves touching rings to the repair.
+    "hole_touching_shell": "POLYGON((0 0,4 0,4 4,0 4,0 0),(0 0,1 1,2 1,0 0))",
+    "raster_staircase_15k": _staircase(5000, -85.92, 33.76, 1e-6),
+}
+
+
+@pytest.mark.parametrize("wkt", list(_VALID_FOR_MAKEVALID.values()), ids=list(_VALID_FOR_MAKEVALID))
+def test_st_makevalid_returns_valid_input_byte_for_byte(wkt):
+    """Valid input, repeated points included, comes back exactly as given
+    (PostGIS: "already-valid inputs are returned without further alteration")."""
+    from daft.functions import st_makevalid
+
+    binary = daft.DataType.binary()
+    df = daft.from_pydict({"g": [wkt]}).select(st_geomfromtext(daft.col("g")).alias("g"))
+    out = df.select(
+        daft.col("g").cast(binary).alias("before"),
+        st_makevalid(daft.col("g")).alias("after").cast(binary).alias("after"),
+        st_isvalid(daft.col("g")).alias("valid"),
+    ).to_pydict()
+    assert out["valid"] == [True]
+    assert out["after"] == out["before"]
+
+
+@pytest.mark.parametrize(
+    "wkt,area",
+    [
+        # The inner hole lies in the outer one, so it becomes an island.
+        ("POLYGON((0 0,9 0,9 9,0 9,0 0),(1 1,8 1,8 8,1 8,1 1),(3 3,4 3,4 4,3 3))", 32.5),
+        ("MULTIPOLYGON(((0 0,2 0,2 2,0 2,0 0)),((1 1,3 1,3 3,1 3,1 1)))", None),
+        ("POLYGON((0 0,4 0,4 4,0 4,0 0),(5 5,6 5,6 6,5 5))", None),
+    ],
+    ids=["nested_holes", "overlapping_parts", "hole_outside_shell"],
+)
+def test_st_makevalid_still_repairs_invalid_input(wkt, area):
+    from daft.functions import st_makevalid
+
+    df = daft.from_pydict({"g": [wkt]}).select(st_geomfromtext(daft.col("g")).alias("g"))
+    out = df.select(
+        st_isvalid(daft.col("g")).alias("before"),
+        st_isvalid(st_makevalid(daft.col("g"))).alias("after"),
+        st_area(st_makevalid(daft.col("g"))).alias("area"),
+    ).to_pydict()
+    assert out["before"] == [False]
+    assert out["after"] == [True]
+    if area is not None:
+        assert out["area"][0] == pytest.approx(area)
 
 
 def test_st_makevalid_valid_multipolygon_passes_through():
