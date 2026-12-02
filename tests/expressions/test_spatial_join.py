@@ -572,6 +572,138 @@ def test_distributed_pure_spatial_join_too_large_gives_clear_error():
             pts.join(polys, on=st_dwithin(polys["qg"], pts["pg"], 1.0)).collect()
 
 
+def _plan_text(df) -> str:
+    import contextlib
+    import io
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        df.explain(True)
+    return buf.getvalue()
+
+
+def _cross_join_points_polys():
+    pts = daft.from_pydict(
+        {"pid": [1, 2, 3, 4], "x": [1.0, 9.0, 1.5, 50.0], "y": [1.0, 9.0, 1.5, 50.0]}
+    ).select("pid", st_point(daft.col("x"), daft.col("y")).alias("pg"))
+    polys = daft.from_pydict(
+        {
+            "qid": [10, 20],
+            "wkt": [
+                "POLYGON((0 0,2 0,2 2,0 2,0 0))",
+                "POLYGON((8 8,10 8,10 10,8 10,8 8))",
+            ],
+        }
+    ).select("qid", st_geomfromtext(daft.col("wkt")).alias("qg"))
+    return pts, polys
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_broadcasts():
+    """`how="cross"` followed by a spatial `.where()` is an inner join with no
+    keys under a spatial Filter. It must plan as the broadcast R-tree join, not
+    a CrossJoin that runs one task per pair of partitions (on pbldg-scale
+    inputs, 49 x 158 = 7,742 tasks that kept the scheduler busy for hours)."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    df = pts.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("pid", "qid")
+
+    plan = _plan_text(df)
+    assert "BroadcastSpatialJoin" in plan
+    assert "CrossJoin" not in plan
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_small_side_on_left():
+    """Same, with the polygons on the LEFT of the cross join and the probe
+    geometry as the predicate's first argument."""
+    from daft.functions import st_within
+
+    pts, polys = _cross_join_points_polys()
+    df = polys.join(pts, how="cross").where(st_within(daft.col("pg"), daft.col("qg"))).select("pid", "qid")
+
+    assert "BroadcastSpatialJoin" in _plan_text(df)
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_mixed_where_keeps_every_conjunct():
+    """A non-spatial conjunct in the same WHERE must still filter: the local
+    NLJ enforces the whole predicate, not only its spatial part. The conjunct
+    reads both sides, so it cannot be pushed below the join."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    df = (
+        pts.join(polys, how="cross")
+        .where(st_contains(daft.col("qg"), daft.col("pg")) & (daft.col("qid") != daft.col("pid") * 10))
+        .select("pid", "qid")
+    )
+
+    assert "BroadcastSpatialJoin" in _plan_text(df)
+    got = df.sort(["pid", "qid"]).to_pydict()
+    assert list(zip(got["pid"], got["qid"])) == [(3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_with_spatial_where_too_large_keeps_cross_join():
+    """When neither side fits under the broadcast threshold, the cross join is
+    kept (it is a valid plan, only slow), unlike the `on=` shape, which errors:
+    the same query must still return the same rows."""
+    from daft.functions import st_contains
+
+    pts, polys = _cross_join_points_polys()
+    with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=1):
+        df = pts.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("pid", "qid")
+        plan = _plan_text(df)
+        got = df.sort(["pid", "qid"]).to_pydict()
+    assert "BroadcastSpatialJoin" not in plan
+    assert "CrossJoin" in plan
+    assert list(zip(got["pid"], got["qid"])) == [(1, 10), (2, 20), (3, 10)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("DAFT_RUNNER") != "ray",
+    reason="BroadcastSpatialJoinNode only exists in the distributed (Ray) pipeline",
+)
+def test_distributed_cross_join_never_broadcasts_a_side_of_unknown_size(tmp_path):
+    """A side with no size estimate reports 0 bytes. The cross join it would
+    replace was memory-bounded, so the keyless WHERE path must not broadcast
+    it: here the polygons are over the 1-byte threshold and the glob side's
+    size is unknown, so the cross join is kept."""
+    from daft.functions import st_contains
+
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.txt").write_text(name)
+    files = daft.from_glob_path(str(tmp_path / "*.txt")).select(
+        daft.col("path"), st_point(daft.lit(1.0), daft.lit(1.0)).alias("pg")
+    )
+    _, polys = _cross_join_points_polys()
+    with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=1):
+        df = files.join(polys, how="cross").where(st_contains(daft.col("qg"), daft.col("pg"))).select("path", "qid")
+        plan = _plan_text(df)
+        got = df.to_pydict()
+    assert "BroadcastSpatialJoin" not in plan
+    assert "CrossJoin" in plan
+    assert sorted(got["qid"]) == [10, 10]
+
+
 @pytest.mark.skipif(
     os.environ.get("DAFT_RUNNER") != "ray",
     reason="grid spatial join only exists in the distributed (Ray) pipeline",
