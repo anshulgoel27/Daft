@@ -102,6 +102,21 @@ A silent fall back to `CrossJoin` is the usual cause of "a spatial join creates 
 
 Ray only. If one side of a join is under `broadcast_join_size_bytes_threshold` (default **10 MiB**), that side is copied to every task and the other side is not shuffled. Task count equals the partition count of the large (receiver) side.
 
+### When to use a broadcast join
+
+| Situation | Broadcast? |
+|---|---|
+| Big table joined to a small lookup or dimension table (codes, regions, a few thousand polygons, a merge source) | **Yes.** No shuffle of the big side, and the join is one task per partition of the big side. |
+| Both sides large | **No.** Use a hash join (shuffle). Broadcasting copies the side to every task. |
+| Small side filtered down from a large table | **Yes**, after `collect()` or a write and re-read so its size is known. |
+| Join keys are heavily skewed on the big side | **Yes** if the other side is small. A broadcast has no key shuffle, so one hot key cannot overload one task. |
+| Left join where the LEFT side is the small one | **No.** The right side is the one broadcast, so the big right table would be copied everywhere. Swap the sides or use an inner join. |
+| Small side is a few hundred MB or more | **No.** It costs that much memory in every task, and the copies add up across the cluster. |
+| Non-equality or spatial condition (`st_contains`, `on=a < b`) | **Yes if one side is small.** It is the only distributed plan that avoids a cross join of all partition pairs. |
+| Merging a small source into a large Delta table | Yes, and automatic. It still walks the whole target; see the merge section. |
+
+Rule of thumb: broadcast when the small side is under about 10% of one worker's memory and the big side is many partitions. Otherwise shuffle.
+
 ```python
 with daft.execution_config_ctx(broadcast_join_size_bytes_threshold=256 * 1024 * 1024):
     out = big.join(small, on="id")
